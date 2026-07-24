@@ -1,0 +1,100 @@
+# WeChat Official Publisher
+
+一个专注于两件事的小工具：将 Markdown 排版为适合微信公众号的 HTML，并将文章发布到微信公众号草稿箱。
+
+## 环境要求
+
+- Python 3.11 或更高版本
+- 已启用开发者接口的微信公众号
+- 运行机器的公网 IP 已加入公众号后台的 IP 白名单
+
+## 安装
+
+在项目目录执行：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+Copy-Item .env.example .env
+```
+
+如果 PowerShell 禁止激活脚本，也可以不激活环境，直接使用：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+## 配置
+
+编辑项目根目录的 `.env`：
+
+```dotenv
+WECHAT_APPID=公众号AppID
+WECHAT_APPSECRET=公众号AppSecret
+WECHAT_AUTHOR=默认作者名
+WECHAT_THUMB_MEDIA_ID=
+```
+
+`WECHAT_THUMB_MEDIA_ID` 是可选的已有永久图片素材 ID，仅在没有显式封面且正文没有图片时使用。`.env` 已被 Git 忽略，不应提交真实凭据。
+
+## 使用
+
+安装后，传入 Markdown 文件即可完成排版和发布：
+
+```powershell
+wechat-publish "D:\articles\example.md"
+```
+
+也可以通过 Python 模块运行：
+
+```powershell
+python -m wechat_publisher "D:\articles\example.md"
+```
+
+工具默认在 Markdown 同目录生成同名 HTML，例如 `example.md` 会生成 `example.html`。HTML 成功生成后才会继续调用微信接口。
+
+只生成 HTML，不发布：
+
+```powershell
+wechat-publish "D:\articles\example.md" --render-only
+```
+
+覆盖自动识别的文章信息：
+
+```powershell
+wechat-publish "D:\articles\example.md" `
+  --title "自定义标题" `
+  --author "作者名" `
+  --digest "自定义摘要" `
+  --cover "D:\articles\cover.jpg" `
+  --output "D:\preview\example.html"
+```
+
+## 默认规则
+
+- 标题取第一个一级标题 `# 标题`，没有一级标题时使用文件名。
+- 正文中的第一个一级标题会从微信正文中移除，避免与草稿标题重复。
+- 未指定摘要时，从排版后的正文纯文本截取前 100 个字符。
+- 相对图片路径以 Markdown 文件所在目录为基准。
+- 本地图片和 HTTP/HTTPS 图片都会上传到微信，再替换正文中的地址。
+- 封面依次选择 `--cover`、正文第一张图片、`WECHAT_THUMB_MEDIA_ID`。
+- 没有可用封面、图片缺失或图片上传失败时，中止发布并返回退出码。
+
+## 图片限制
+
+工具不生成、裁剪或压缩图片。请在发布前确保图片符合微信接口要求：
+
+- 正文图片：JPG 或 PNG，不超过 1 MB。
+- 封面图片：JPG、PNG、GIF 或 BMP，不超过 2 MB。
+
+## 测试
+
+离线测试使用模拟响应，不会访问微信公众号：
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+真实发布测试会在公众号草稿箱中创建草稿，应单独、显式执行。
+
