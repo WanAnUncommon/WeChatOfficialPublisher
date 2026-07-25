@@ -8,7 +8,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from .renderer import render_markdown
+from .renderer import DEFAULT_FOOTER_TEXT, render_markdown
 from .wechat import WeChatClient, WeChatError
 
 
@@ -45,6 +45,19 @@ def _load_environment(source_path: Path) -> None:
             loaded.add(resolved)
 
 
+def _environment_flag(name: str, *, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} 必须是 true/false、yes/no、on/off 或 1/0")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     source_path = args.markdown_file.expanduser().resolve()
@@ -55,11 +68,15 @@ def main(argv: list[str] | None = None) -> int:
         if source_path.suffix.lower() not in {".md", ".markdown"}:
             raise ValueError(f"输入文件不是 Markdown 文件：{source_path}")
 
+        _load_environment(source_path)
+        footer_enabled = _environment_flag("WECHAT_FOOTER_ENABLED", default=True)
+        footer_text = os.getenv("WECHAT_FOOTER_TEXT", DEFAULT_FOOTER_TEXT)
         markdown_text = source_path.read_text(encoding="utf-8-sig")
         rendered = render_markdown(
             markdown_text,
             source_path=source_path,
             title_override=args.title,
+            footer_text=footer_text if footer_enabled else None,
         )
 
         output_path = (
@@ -75,7 +92,6 @@ def main(argv: list[str] | None = None) -> int:
             print("已按 --render-only 跳过微信发布。")
             return 0
 
-        _load_environment(source_path)
         appid = os.getenv("WECHAT_APPID", "").strip()
         appsecret = os.getenv("WECHAT_APPSECRET", "").strip()
         author = args.author if args.author is not None else os.getenv("WECHAT_AUTHOR", "")

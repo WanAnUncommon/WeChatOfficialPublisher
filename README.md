@@ -34,9 +34,13 @@ WECHAT_APPID=公众号AppID
 WECHAT_APPSECRET=公众号AppSecret
 WECHAT_AUTHOR=默认作者名
 WECHAT_THUMB_MEDIA_ID=
+WECHAT_FOOTER_ENABLED=true
+WECHAT_FOOTER_TEXT=感谢你读到这里，如果觉得不错，随手点个赞吧，如果想第一时间收到推送，点个星标⭐～，我们，下次再见。
 ```
 
 `WECHAT_THUMB_MEDIA_ID` 是可选的已有永久图片素材 ID，仅在没有显式封面且正文没有图片时使用。`.env` 已被 Git 忽略，不应提交真实凭据。
+
+`WECHAT_FOOTER_ENABLED` 控制是否在正文末尾添加加粗结尾文案，支持 `true/false`、`yes/no`、`on/off` 或 `1/0`。`WECHAT_FOOTER_TEXT` 可修改文案内容。
 
 ## 使用
 
@@ -76,6 +80,7 @@ wechat-publish "D:\articles\example.md" `
 - 标题取第一个一级标题 `# 标题`，没有一级标题时使用文件名。
 - 正文中的第一个一级标题会从微信正文中移除，避免与草稿标题重复。
 - 未指定摘要时，从排版后的正文纯文本截取前 100 个字符。
+- 默认在正文末尾添加 `.env` 中配置的加粗结尾文案；该文案不计入自动摘要。
 - 相对图片路径以 Markdown 文件所在目录为基准。
 - 本地图片和 HTTP/HTTPS 图片都会上传到微信，再替换正文中的地址。
 - 封面依次选择 `--cover`、正文第一张图片、`WECHAT_THUMB_MEDIA_ID`。
@@ -83,7 +88,7 @@ wechat-publish "D:\articles\example.md" `
 
 ## 图片限制
 
-工具不生成、裁剪或压缩图片。请在发布前确保图片符合微信接口要求：
+工具不会修改原始图片或 Markdown。引用 WebP 图片时，会在内存中自动转换和压缩：不透明图片使用 JPEG，带透明通道的图片使用 PNG；如果仍超过限制，则逐步缩小尺寸。整个过程不会生成临时图片文件。
 
 - 正文图片：JPG 或 PNG，不超过 1 MB。
 - 封面图片：JPG、PNG、GIF 或 BMP，不超过 2 MB。

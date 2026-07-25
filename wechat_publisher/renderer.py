@@ -10,6 +10,10 @@ from bs4 import BeautifulSoup
 
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "article.html"
+DEFAULT_FOOTER_TEXT = (
+    "感谢你读到这里，如果觉得不错，随手点个赞吧，如果想第一时间收到推送，"
+    "点个星标⭐～，我们，下次再见。"
+)
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,7 @@ def render_markdown(
     *,
     source_path: str | Path,
     title_override: str | None = None,
+    footer_text: str | None = DEFAULT_FOOTER_TEXT,
 ) -> RenderedArticle:
     source = Path(source_path)
     converted = markdown.markdown(
@@ -142,6 +147,11 @@ def render_markdown(
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     style_match = re.search(r"<style>(.*?)</style>", template, flags=re.DOTALL)
     css_rules = _parse_css(style_match.group(1)) if style_match else []
+    digest = _plain_text_digest(cleaned)
+    footer = footer_text.strip() if footer_text is not None else ""
+    if footer:
+        cleaned += f"<p><strong>{html.escape(footer)}</strong></p>"
+
     body_html = _inline_styles(cleaned, css_rules)
     body_html = re.sub(r">\s+<", "><", body_html).strip()
 
@@ -149,7 +159,7 @@ def render_markdown(
     full_html = full_html.replace("{{ content }}", body_html)
     return RenderedArticle(
         title=title,
-        digest=_plain_text_digest(body_html),
+        digest=digest,
         body_html=body_html,
         full_html=full_html,
     )

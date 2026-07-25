@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image, UnidentifiedImageError
 
 
 TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/token"
@@ -64,6 +65,8 @@ def _guess_mime(filename: str, data: bytes, response_mime: str = "") -> str:
         return "image/gif"
     if data.startswith(b"BM"):
         return "image/bmp"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
 
     candidate = response_mime.partition(";")[0].strip().lower()
     if candidate.startswith("image/"):
@@ -80,6 +83,80 @@ def _filename_for_url(url: str, mime_type: str) -> str:
         return filename
     extension = mimetypes.guess_extension(mime_type) or ".jpg"
     return f"remote-image{extension}"
+
+
+def _webp_has_transparency(image: Image.Image) -> bool:
+    return image.mode in {"RGBA", "LA"} or (
+        image.mode == "P" and "transparency" in image.info
+    )
+
+
+def _next_smaller_size(size: tuple[int, int]) -> tuple[int, int]:
+    width, height = size
+    smaller = (max(1, round(width * 0.85)), max(1, round(height * 0.85)))
+    if smaller == size:
+        return max(1, width - 1), max(1, height - 1)
+    return smaller
+
+
+def _convert_webp_for_wechat(asset: ImageAsset) -> ImageAsset:
+    if asset.mime_type != "image/webp":
+        return asset
+
+    try:
+        with Image.open(io.BytesIO(asset.data)) as image:
+            image.seek(0)
+            image.load()
+            has_transparency = _webp_has_transparency(image)
+            converted = image.convert("RGBA" if has_transparency else "RGB")
+
+            while True:
+                if has_transparency:
+                    for colors in (256, 192, 128, 96, 64, 32):
+                        candidate = io.BytesIO()
+                        quantized = converted.quantize(
+                            colors=colors,
+                            method=Image.Quantize.FASTOCTREE,
+                            dither=Image.Dither.FLOYDSTEINBERG,
+                        )
+                        quantized.save(candidate, format="PNG", optimize=True)
+                        data = candidate.getvalue()
+                        if len(data) <= CONTENT_IMAGE_MAX_BYTES:
+                            return ImageAsset(
+                                source=asset.source,
+                                filename=f"{Path(asset.filename).stem}.png",
+                                mime_type="image/png",
+                                data=data,
+                            )
+                else:
+                    for quality in (90, 85, 80, 75, 70, 60, 50, 40, 30, 20):
+                        candidate = io.BytesIO()
+                        converted.save(
+                            candidate,
+                            format="JPEG",
+                            quality=quality,
+                            optimize=True,
+                            progressive=True,
+                        )
+                        data = candidate.getvalue()
+                        if len(data) <= CONTENT_IMAGE_MAX_BYTES:
+                            return ImageAsset(
+                                source=asset.source,
+                                filename=f"{Path(asset.filename).stem}.jpg",
+                                mime_type="image/jpeg",
+                                data=data,
+                            )
+
+                smaller_size = _next_smaller_size(converted.size)
+                if smaller_size == converted.size:
+                    break
+                converted = converted.resize(smaller_size, Image.Resampling.LANCZOS)
+    except (OSError, ValueError, UnidentifiedImageError) as exc:
+        raise WeChatError(f"无法转换或压缩 WebP 图片：{asset.source}") from exc
+
+    raise WeChatError(
+        f"WebP 图片转换后仍超过 1 MB 微信限制：{asset.source}"
+    )
 
 
 class WeChatClient:
@@ -176,11 +253,13 @@ class WeChatClient:
 
         if not data:
             raise WeChatError(f"图片内容为空：{source}")
-        return ImageAsset(
-            source=source,
-            filename=filename,
-            mime_type=mime_type,
-            data=data,
+        return _convert_webp_for_wechat(
+            ImageAsset(
+                source=source,
+                filename=filename,
+                mime_type=mime_type,
+                data=data,
+            )
         )
 
     def _upload_content_image(self, token: str, asset: ImageAsset) -> str:

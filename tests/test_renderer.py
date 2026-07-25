@@ -27,6 +27,27 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(rendered.title, "fallback-name")
         self.assertEqual(rendered.digest, "这是一段正文。 第二段。")
 
+    def test_appends_bold_footer_without_adding_it_to_digest(self) -> None:
+        rendered = render_markdown(
+            "正文。",
+            source_path=Path("article.md"),
+            footer_text="自定义结尾 <内容>",
+        )
+
+        self.assertIn("<strong", rendered.body_html)
+        self.assertIn("自定义结尾 &lt;内容&gt;", rendered.body_html)
+        self.assertTrue(rendered.body_html.endswith("</strong></p>"))
+        self.assertEqual(rendered.digest, "正文。")
+
+    def test_can_disable_footer(self) -> None:
+        rendered = render_markdown(
+            "正文。",
+            source_path=Path("article.md"),
+            footer_text=None,
+        )
+
+        self.assertNotIn("感谢你读到这里", rendered.body_html)
+
     def test_removes_executable_html(self) -> None:
         rendered = render_markdown(
             '# 标题\n\n<script>alert(1)</script><p onclick="run()">正文</p>',
