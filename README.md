@@ -84,6 +84,7 @@ wechat-publish "D:\articles\example.md" `
 - 相对图片路径以 Markdown 文件所在目录为基准。
 - 本地图片和 HTTP/HTTPS 图片都会上传到微信，再替换正文中的地址。
 - 封面依次选择 `--cover`、正文第一张图片、`WECHAT_THUMB_MEDIA_ID`。
+- 正文长度不在本地拦截，由微信公众号接口执行最终校验。
 - 没有可用封面、图片缺失或图片上传失败时，中止发布并返回退出码。
 
 ## 图片限制

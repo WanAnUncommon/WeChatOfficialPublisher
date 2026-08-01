@@ -20,7 +20,6 @@ DRAFT_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
 
 CONTENT_IMAGE_MAX_BYTES = 1_000_000
 COVER_IMAGE_MAX_BYTES = 2_000_000
-MAX_CONTENT_CHARACTERS = 20_000
 
 CONTENT_IMAGE_MIMES = {"image/jpeg", "image/png"}
 COVER_IMAGE_MIMES = CONTENT_IMAGE_MIMES | {"image/gif", "image/bmp"}
@@ -362,10 +361,6 @@ class WeChatClient:
     ) -> str:
         if not title.strip():
             raise WeChatError("文章标题不能为空")
-        if len(content) > MAX_CONTENT_CHARACTERS:
-            raise WeChatError(
-                f"排版后的正文超过 {MAX_CONTENT_CHARACTERS} 字符微信限制"
-            )
 
         token = self.get_access_token()
         content, first_asset = self._process_content_images(
@@ -381,10 +376,6 @@ class WeChatClient:
         if not selected_thumb_media_id:
             raise WeChatError(
                 "文章没有可用封面；请使用 --cover，或配置 WECHAT_THUMB_MEDIA_ID"
-            )
-        if len(content) > MAX_CONTENT_CHARACTERS:
-            raise WeChatError(
-                f"排版后的正文超过 {MAX_CONTENT_CHARACTERS} 字符微信限制"
             )
 
         article: dict[str, object] = {

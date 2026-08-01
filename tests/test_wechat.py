@@ -64,6 +64,24 @@ class WeChatClientTests(unittest.TestCase):
         self.assertEqual(media_id, "draft-media")
         self.assertEqual(session.post.call_count, 1)
 
+    def test_submits_content_longer_than_twenty_thousand_characters(self) -> None:
+        session = Mock()
+        session.get.return_value = response({"access_token": "token"})
+        session.post.return_value = response({"media_id": "draft-media"})
+        client = WeChatClient("appid", "secret", session=session)
+        content = f"<p>{'正文' * 10_001}</p>"
+
+        media_id = client.publish_draft(
+            title="标题",
+            content=content,
+            base_dir=Path.cwd(),
+            thumb_media_id="existing-thumb",
+        )
+
+        self.assertEqual(media_id, "draft-media")
+        payload = json.loads(session.post.call_args.kwargs["data"].decode("utf-8"))
+        self.assertEqual(payload["articles"][0]["content"], content)
+
     def test_text_only_article_without_cover_is_rejected(self) -> None:
         session = Mock()
         session.get.return_value = response({"access_token": "token"})
