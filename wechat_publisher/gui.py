@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import tkinter as tk
 import webbrowser
+from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -13,7 +15,24 @@ from PIL import Image, ImageOps, ImageTk
 
 from .csdn import CsdnDraft, save_csdn_draft
 from .settings import form_defaults, save_settings
-from .workflow import ArticleOptions, DraftOptions, prepare_article, prepare_csdn_article, read_article, upload_article
+from .workflow import (
+    ArticleOptions, DraftOptions, prepare_article, prepare_csdn_article,
+    prepare_zhihu_article, read_article, upload_article,
+)
+from .zhihu import ZhihuDraft, save_zhihu_draft
+
+
+DRAFT_PLATFORMS = ("微信公众号", "CSDN", "知乎")
+WECHAT_DRAFTS_URL = "https://mp.weixin.qq.com/"
+DraftResult = str | CsdnDraft | ZhihuDraft
+
+
+def center_window(window: tk.Tk | tk.Toplevel):
+    # 等布局算出所需尺寸后再定位，避免按初始的 1×1 尺寸计算。
+    window.update_idletasks()
+    x = max(0, (window.winfo_screenwidth() - window.winfo_reqwidth()) // 2)
+    y = max(0, (window.winfo_screenheight() - window.winfo_reqheight()) // 2)
+    window.geometry(f"+{x}+{y}")
 
 
 def process_article(article: ArticleOptions, draft: DraftOptions | None) -> str:
@@ -59,9 +78,15 @@ class ArticleWindow:
         self.root = root
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.preview_pool = ThreadPoolExecutor(max_workers=2)
-        self.job: Future[str] | Future[CsdnDraft] | None = None
+        self.job: Future[DraftResult] | None = None
         self.job_status: SimpleQueue[str] = SimpleQueue()
-        self.csdn_url = ""
+        self.pending_drafts: deque[str] = deque()
+        self.active_platform: str | None = None
+        self.draft_tasks: dict[str, Callable[[], DraftResult]] = {}
+        self.draft_errors: dict[str, str] = {}
+        self.platform_choices: dict[str, tk.BooleanVar] = {}
+        self.platform_status: dict[str, tk.StringVar] = {}
+        self.platform_actions: dict[str, ttk.Button] = {}
         self.preview_job: Future | None = None
         self.preview_timer = None
         self.preview_image = None
@@ -111,13 +136,26 @@ class ArticleWindow:
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(8, 4))
-        self.render = ttk.Button(actions, text="生成HTML", command=lambda: self.start(False))
-        self.upload = ttk.Button(actions, text="上传到微信草稿箱", command=lambda: self.start(True))
-        self.csdn = ttk.Button(actions, text="保存到 CSDN 草稿箱", command=self.start_csdn)
-        self.open_csdn = ttk.Button(actions, text="打开 CSDN 草稿", command=self.open_csdn_draft)
+        self.render = ttk.Button(actions, text="生成HTML", command=self.start_render)
+        self.publish = ttk.Button(actions, text="保存到所选草稿箱", command=self.start_drafts)
         self.render.pack(side="left")
-        self.upload.pack(side="left", padx=8)
-        self.csdn.pack(side="left")
+        self.publish.pack(side="left", padx=8)
+        platforms = ttk.LabelFrame(outer, text="草稿平台", padding=6)
+        platforms.pack(fill="x", pady=(0, 6))
+        for column, platform in enumerate(DRAFT_PLATFORMS):
+            platforms.columnconfigure(column, weight=1, uniform="draft_platform")
+            item = ttk.Frame(platforms, padding=(6, 0))
+            item.grid(row=0, column=column, sticky="ew")
+            selected = tk.BooleanVar(value=False)
+            status = tk.StringVar(value="待选择")
+            self.platform_choices[platform] = selected
+            self.platform_status[platform] = status
+            ttk.Checkbutton(item, text=platform, variable=selected).grid(row=0, column=0, sticky="w")
+            ttk.Label(item, textvariable=status).grid(row=1, column=0, sticky="w", pady=2)
+            action = ttk.Button(item, text="打开草稿箱")
+            self.platform_actions[platform] = action
+            action.grid(row=2, column=0, sticky="w")
+            action.grid_remove()
         ttk.Label(outer, textvariable=self.status, wraplength=580, justify="left").pack(anchor="w")
         root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -127,8 +165,7 @@ class ArticleWindow:
         entry = ttk.Entry(page, textvariable=self.fields[key], width=52, show="*" if secret else "")
         entry.grid(row=row, column=1, sticky="ew", pady=3)
         if browse:
-            ttk.Button(page, text="浏览…", command=lambda: self.browse(key)).grid(
-                row=row, column=2, padx=(8, 0))
+            ttk.Button(page, text="浏览…", command=lambda: self.browse(key)).grid(row=row, column=2, padx=(8, 0))
         return entry
 
     def add_text(self, page, row, key, label):
@@ -266,12 +303,15 @@ class ArticleWindow:
             self.cover_window.lift()
             return
         self.cover_window = tk.Toplevel(self.root)
+        self.cover_window.withdraw()
         self.cover_window.title("封面大图")
         self.cover_window.transient(self.root)
         self.large_photo = ImageTk.PhotoImage(self.large_cover, master=self.cover_window)
         ttk.Label(self.cover_window, image=self.large_photo).pack()
         self.cover_window.protocol("WM_DELETE_WINDOW", self.close_cover)
         self.cover_window.bind("<Escape>", self.close_cover)
+        center_window(self.cover_window)
+        self.cover_window.deiconify()
         self.cover_window.focus_set()
 
     def close_cover(self, _event=None):
@@ -280,14 +320,7 @@ class ArticleWindow:
             self.cover_window = None
             self.large_photo = None
 
-    def start(self, upload: bool):
-        if self.job is not None:
-            return
-        if not self.get("source").strip():
-            self.status.set("请选择 Markdown 文件。")
-            return
-        if not self.select_source():
-            return
+    def save_form_settings(self):
         settings = {key: self.get(key) for key in self.defaults}
         # 文章署名只属于当前文章。用户主动改写作者时才更新默认署名。
         if self.get("author") == self.auto_author:
@@ -295,53 +328,103 @@ class ArticleWindow:
         try:
             save_settings(settings, previous=self.defaults)
         except (OSError, ValueError) as error:
-            self.status.set(f"配置保存失败：{error}")
-            return
+            raise ValueError(f"配置保存失败：{error}") from error
         self.defaults = settings
         self.auto_author = self.get("author")
-        article = self.article_options()
-        draft = None
-        if upload:
-            draft = DraftOptions(
-                appid=self.get("appid"), appsecret=self.get("appsecret"), author=self.get("author"),
-                digest=self.get("digest"), cover=self.get("cover"), thumb_media_id=self.get("thumb_media_id"),
-            )
-        self.begin_job(
-            self.pool.submit(process_article, article, draft),
-            "正在整理并上传文章…" if upload else "正在整理文章…",
-        )
+
+    def ready_to_start(self) -> bool:
+        if self.job is not None:
+            return False
+        if not self.get("source").strip():
+            self.status.set("请选择 Markdown 文件。")
+            return False
+        return self.select_source()
+
+    def start_render(self):
+        if not self.ready_to_start():
+            return
+        try:
+            self.save_form_settings()
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        self.begin_job(self.pool.submit(process_article, self.article_options(), None), "正在整理文章…")
 
     def article_options(self):
         return ArticleOptions(self.get("source"), self.get("output"), self.get("title"),
-                              self.get("footer") if self.footer_enabled.get() else None)
+                              self.get("footer") if self.footer_enabled.get() else None,
+                              cover=self.get("cover"))
 
-    def start_csdn(self):
+    def start_drafts(self):
         if self.job is not None:
             return
-        if not self.get("source").strip():
-            self.status.set("请选择 Markdown 文件。")
+        selected = [platform for platform, choice in self.platform_choices.items() if choice.get()]
+        if not selected:
+            self.status.set("请至少选择一个草稿平台。")
             return
-        if not self.select_source():
+        if not self.ready_to_start():
             return
         options = self.article_options()
+        # 保存本次提交的表单参数，供队列及单独重试使用。
+        draft = DraftOptions(
+            appid=self.get("appid"), appsecret=self.get("appsecret"), author=self.get("author"),
+            digest=self.get("digest"), cover=options.cover, thumb_media_id=self.get("thumb_media_id"),
+        )
+        tasks: dict[str, Callable[[], DraftResult]] = {
+            "CSDN": lambda: save_csdn_draft(prepare_csdn_article(options), self.job_status.put),
+            "知乎": lambda: save_zhihu_draft(prepare_zhihu_article(options), self.job_status.put),
+        }
+        self.draft_errors.clear()
+        if "微信公众号" in selected:
+            try:
+                self.save_form_settings()
+            except ValueError as error:
+                self.draft_errors["微信公众号"] = str(error)
+            tasks["微信公众号"] = lambda: process_article(options, draft)
+        self.draft_tasks = {platform: tasks[platform] for platform in selected}
+        self.pending_drafts.extend(selected)
+        for platform in DRAFT_PLATFORMS:
+            self.platform_status[platform].set("等待保存" if platform in selected else "待选择")
+            self.platform_actions[platform].grid_remove()
+        self.start_next_draft()
 
-        def save():
-            return save_csdn_draft(prepare_csdn_article(options), self.job_status.put)
+    def start_next_draft(self):
+        # 逐个启动浏览器流程，避免不同平台的登录窗口同时抢占焦点。
+        while self.pending_drafts:
+            platform = self.pending_drafts.popleft()
+            if platform in self.draft_errors:
+                self.show_draft_error(platform, self.draft_errors[platform])
+                continue
+            self.active_platform = platform
+            self.platform_status[platform].set("保存中")
+            self.begin_job(self.pool.submit(self.draft_tasks[platform]), f"正在保存{platform}草稿…")
+            return
+        self.status.set("草稿保存已结束。点击失败项的「重试」可查看详情并单独重试。"
+                        if self.draft_errors else "所选平台的草稿已保存。")
 
-        self.begin_job(self.pool.submit(save), "正在准备 CSDN 草稿…")
+    def show_draft_error(self, platform: str, error: str):
+        self.draft_errors[platform] = error
+        self.platform_status[platform].set("保存失败")
+        action = self.platform_actions[platform]
+        action.configure(text="重试", command=lambda: self.retry_draft(platform))
+        action.grid()
+
+    def retry_draft(self, platform: str):
+        if self.job is not None:
+            return
+        if not messagebox.askretrycancel(f"{platform}草稿保存失败", self.draft_errors[platform], parent=self.root):
+            return
+        del self.draft_errors[platform]
+        self.platform_actions[platform].grid_remove()
+        self.pending_drafts.append(platform)
+        self.start_next_draft()
 
     def begin_job(self, job, status):
-        self.csdn_url = ""
-        self.open_csdn.pack_forget()
-        for button in (self.render, self.upload, self.csdn):
+        for button in (self.render, self.publish):
             button.state(["disabled"])
         self.status.set(status)
         self.job = job
         self.root.after(100, self.check_result)
-
-    def open_csdn_draft(self):
-        if self.csdn_url:
-            webbrowser.open(self.csdn_url)
 
     def check_result(self):
         # 后台线程通过队列通知窗口，包括首次登录和图片上传进度。
@@ -353,20 +436,30 @@ class ArticleWindow:
         if not self.job.done():
             self.root.after(100, self.check_result)
             return
+        platform = self.active_platform
         try:
             result = self.job.result()
-            if isinstance(result, CsdnDraft):
-                self.csdn_url = result.url
-                self.open_csdn.pack(side="left", padx=(8, 0))
-                self.status.set(f"CSDN 草稿已保存：{result.url}")
+            if platform is not None:
+                url = WECHAT_DRAFTS_URL if isinstance(result, str) else result.url
+                action = self.platform_actions[platform]
+                action.configure(text="打开草稿箱", command=lambda: webbrowser.open(url))
+                action.grid()
+                self.platform_status[platform].set("保存成功")
+                self.status.set(result if isinstance(result, str) else f"{platform}草稿已保存：{url}")
             else:
                 self.status.set(result)
         except Exception as error:
             self.status.set(str(error))
+            if platform is not None:
+                self.show_draft_error(platform, str(error))
         finally:
             self.job = None
-            for button in (self.render, self.upload, self.csdn):
-                button.state(["!disabled"])
+            self.active_platform = None
+            if self.pending_drafts:
+                self.start_next_draft()
+            if self.job is None:
+                for button in (self.render, self.publish):
+                    button.state(["!disabled"])
 
     def close(self):
         if self.job is not None:
@@ -381,5 +474,8 @@ class ArticleWindow:
 
 def open_window():
     root = tk.Tk()
+    root.withdraw()
     ArticleWindow(root)
+    center_window(root)
+    root.deiconify()
     root.mainloop()

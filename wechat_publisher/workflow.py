@@ -6,11 +6,13 @@ from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import markdown
 from bs4 import BeautifulSoup
 
 from .csdn import CsdnArticle
-from .renderer import RenderedArticle, _article_header, render_markdown
+from .renderer import RenderedArticle, _article_header, _clean_fragment, render_markdown
 from .wechat import WeChatClient
+from .zhihu import ZhihuArticle
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,7 @@ class ArticleOptions:
     output_dir: str = ""
     title: str = ""
     footer: str | None = None
+    cover: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,25 @@ def prepare_csdn_article(options: ArticleOptions) -> CsdnArticle:
         lines = "<br>".join(html.escape(line) for line in footer.splitlines())
         body = body.rstrip("\n") + f"\n\n<strong>{lines}</strong>\n"
     return CsdnArticle(source, title, body)
+
+
+def prepare_zhihu_article(options: ArticleOptions) -> ZhihuArticle:
+    source, text = _read_source(options)
+    header, body = _article_header(text)
+    # 知乎使用富文本结构，直接从 Markdown 生成正文，保留代码块和表格。
+    converted = markdown.markdown(body, extensions=["extra", "sane_lists"], output_format="html5")
+    fragment, detected_title = _clean_fragment(converted)
+    title = (options.title.strip() or header.get("title") or detected_title or source.stem).strip()
+    if not title:
+        raise ValueError("知乎草稿标题不能为空。")
+    content = BeautifulSoup(fragment, "html.parser")
+    if not content.get_text(strip=True) and not content.find("img", src=True):
+        raise ValueError("知乎草稿正文不能为空。")
+    footer = (options.footer or "").strip()
+    if footer:
+        lines = "<br>".join(html.escape(line) for line in footer.splitlines())
+        fragment += f"<p><strong>{lines}</strong></p>"
+    return ZhihuArticle(source, title, fragment, cover=options.cover.strip())
 
 
 def prepare_article(options: ArticleOptions) -> PreparedArticle:
