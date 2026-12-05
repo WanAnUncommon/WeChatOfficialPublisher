@@ -6,14 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import markdown
+import yaml
 from bs4 import BeautifulSoup
 
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "article.html"
-DEFAULT_FOOTER_TEXT = (
-    "感谢你读到这里，如果觉得不错，随手点个赞吧，如果想第一时间收到推送，"
-    "点个星标⭐～，我们，下次再见。"
-)
 
 
 @dataclass(frozen=True)
@@ -22,6 +19,32 @@ class RenderedArticle:
     digest: str
     body_html: str
     full_html: str
+    author: str = ""
+    first_image: str = ""
+
+
+def _article_header(text: str) -> tuple[dict[str, str], str]:
+    """只读取文首有边界的 YAML 配置，普通 Markdown 分隔线留给排版器。"""
+    match = re.match(r"\A---[ \t]*\n(.*?)^(?:---|\.\.\.)[ \t]*(?:\n|\Z)", text, re.M | re.S)
+    if not match or not re.search(r"^[\w-]+:", match[1], re.M):
+        return {}, text
+    try:
+        header = yaml.safe_load(match[1])
+    except yaml.YAMLError as error:
+        raise ValueError("Markdown 文首的 YAML 格式有误，请检查冒号、引号和缩进。") from error
+    if not isinstance(header, dict):
+        return {}, text
+    fields = {key: value.strip() for key, value in header.items() if isinstance(value, str)}
+    return fields, text[match.end():]
+
+
+def _opening_author(text: str) -> str:
+    # 只在文首（可在一级标题之后）识别独立署名，避免误取正文引用。
+    match = re.match(
+        r"\A\s*(?:\#[ \t]+[^\n]*\n\s*)?(?:作者|Author)[ \t]*[:：][ \t]*([^\n]+)",
+        text, re.I,
+    )
+    return match[1].strip() if match else ""
 
 
 def _remove_media_blocks(css_text: str) -> str:
@@ -131,26 +154,31 @@ def render_markdown(
     *,
     source_path: str | Path,
     title_override: str | None = None,
-    footer_text: str | None = DEFAULT_FOOTER_TEXT,
+    footer_text: str | None = None,
 ) -> RenderedArticle:
     source = Path(source_path)
+    header, markdown_text = _article_header(markdown_text)
+    author = header.get("author") or _opening_author(markdown_text)
     converted = markdown.markdown(
         markdown_text,
         extensions=["extra", "sane_lists"],
         output_format="html5",
     )
     cleaned, detected_title = _clean_fragment(converted)
-    title = (title_override or detected_title or source.stem).strip()
+    title = (title_override or header.get("title") or detected_title or source.stem).strip()
     if not title:
         raise ValueError("文章标题不能为空")
 
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     style_match = re.search(r"<style>(.*?)</style>", template, flags=re.DOTALL)
     css_rules = _parse_css(style_match.group(1)) if style_match else []
-    digest = _plain_text_digest(cleaned)
+    digest = header.get("summary") or header.get("description") or _plain_text_digest(cleaned)
+    image = BeautifulSoup(cleaned, "html.parser").find("img", src=True)
+    first_image = str(image["src"]).strip() if image else ""
     footer = footer_text.strip() if footer_text is not None else ""
     if footer:
-        cleaned += f"<p><strong>{html.escape(footer)}</strong></p>"
+        lines = "<br/>".join(html.escape(line) for line in footer.splitlines())
+        cleaned += f"<p><strong>{lines}</strong></p>"
 
     body_html = _inline_styles(cleaned, css_rules)
     body_html = re.sub(r">\s+<", "><", body_html).strip()
@@ -162,5 +190,7 @@ def render_markdown(
         digest=digest,
         body_html=body_html,
         full_html=full_html,
+        author=author,
+        first_image=first_image,
     )
 

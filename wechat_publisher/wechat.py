@@ -375,7 +375,7 @@ class WeChatClient:
             selected_thumb_media_id = self._upload_cover(token, first_asset)
         if not selected_thumb_media_id:
             raise WeChatError(
-                "文章没有可用封面；请使用 --cover，或配置 WECHAT_THUMB_MEDIA_ID"
+                "文章没有可用封面，请选择封面图片，或在公众号设置中填写备用封面素材 ID。"
             )
 
         article: dict[str, object] = {

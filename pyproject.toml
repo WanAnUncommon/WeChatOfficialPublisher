@@ -5,19 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wechat-official-publisher"
 version = "0.1.0"
-description = "Render Markdown and publish it to a WeChat Official Account draft box"
+description = "Render Markdown and save drafts to WeChat Official Accounts and CSDN"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.12,<5",
     "Markdown>=3.6,<4",
     "Pillow>=10,<13",
+    "playwright>=1.52,<2",
+    "PyYAML>=6,<7",
     "python-dotenv>=1.0,<2",
     "requests>=2.31,<3",
 ]
-
-[project.scripts]
-wechat-publish = "wechat_publisher.cli:run"
 
 [tool.setuptools.packages.find]
 where = ["."]
