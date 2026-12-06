@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
 import tkinter as tk
 import webbrowser
 from collections import deque
@@ -13,18 +15,27 @@ from tkinter import filedialog, messagebox, ttk
 import requests
 from PIL import Image, ImageOps, ImageTk
 
+from .aliyun import PLATFORM as ALIYUN_PLATFORM, save_aliyun_draft
 from .csdn import CsdnDraft, save_csdn_draft
+from .juejin import save_juejin_draft
 from .settings import form_defaults, save_settings
+from .tencent_cloud import save_tencent_cloud_draft
+from .web_drafts import RemoteImageError, WebDraft, download_image
 from .workflow import (
     ArticleOptions, DraftOptions, prepare_article, prepare_csdn_article,
-    prepare_zhihu_article, read_article, upload_article,
+    prepare_web_draft_article, prepare_zhihu_article, read_article, upload_article,
 )
 from .zhihu import ZhihuDraft, save_zhihu_draft
 
 
-DRAFT_PLATFORMS = ("微信公众号", "CSDN", "知乎")
+COMMUNITY_DRAFTS = {
+    "掘金": save_juejin_draft,
+    ALIYUN_PLATFORM: save_aliyun_draft,
+    "腾讯云开发者社区": save_tencent_cloud_draft,
+}
+DRAFT_PLATFORMS = ("微信公众号", "CSDN", "知乎", *COMMUNITY_DRAFTS)
 WECHAT_DRAFTS_URL = "https://mp.weixin.qq.com/"
-DraftResult = str | CsdnDraft | ZhihuDraft
+DraftResult = str | CsdnDraft | ZhihuDraft | WebDraft
 
 
 def center_window(window: tk.Tk | tk.Toplevel):
@@ -52,17 +63,8 @@ def process_article(article: ArticleOptions, draft: DraftOptions | None) -> str:
 
 
 def load_cover_preview(source: str, directory: Path, bounds: tuple[int, int]) -> Image.Image:
-    if source.lower().startswith(("https://", "http://")):
-        # 限制预览下载量，避免仅选择文章就把大文件全部读入内存。
-        with requests.get(source, stream=True, timeout=(4, 8)) as response:
-            response.raise_for_status()
-            data = io.BytesIO()
-            for chunk in response.iter_content(64 * 1024):
-                if data.tell() + len(chunk) > 12 * 1024 * 1024:
-                    raise ValueError("图片过大")
-                data.write(chunk)
-            data.seek(0)
-        location = data
+    if source.lower().startswith(("https://", "http://", "//")):
+        location = io.BytesIO(download_image(source, limit_mb=12))
     else:
         location = directory / Path(source).expanduser()
     with Image.open(location) as image:
@@ -84,9 +86,11 @@ class ArticleWindow:
         self.active_platform: str | None = None
         self.draft_tasks: dict[str, Callable[[], DraftResult]] = {}
         self.draft_errors: dict[str, str] = {}
+        self.draft_warnings: dict[str, tuple[str, ...]] = {}
         self.platform_choices: dict[str, tk.BooleanVar] = {}
         self.platform_status: dict[str, tk.StringVar] = {}
         self.platform_actions: dict[str, ttk.Button] = {}
+        self.platform_review: dict[str, ttk.Button] = {}
         self.preview_job: Future | None = None
         self.preview_timer = None
         self.preview_image = None
@@ -123,7 +127,7 @@ class ArticleWindow:
         cover = self.add_field(article, 5, "cover", "封面路径或网址", browse=True)
         cover.bind("<Return>", lambda _: self.refresh_preview())
         cover.bind("<FocusOut>", lambda _: self.refresh_preview())
-        self.preview = ttk.Label(article, text="暂无封面")
+        self.preview = ttk.Label(article, text="暂无封面", wraplength=400)
         self.preview.grid(row=6, column=1, sticky="w")
         self.preview.bind("<Button-1>", self.show_cover)
         ttk.Checkbutton(article, text="添加文末文案", variable=self.footer_enabled).grid(
@@ -142,10 +146,12 @@ class ArticleWindow:
         self.publish.pack(side="left", padx=8)
         platforms = ttk.LabelFrame(outer, text="草稿平台", padding=6)
         platforms.pack(fill="x", pady=(0, 6))
-        for column, platform in enumerate(DRAFT_PLATFORMS):
+        for column in range(3):
             platforms.columnconfigure(column, weight=1, uniform="draft_platform")
+        for index, platform in enumerate(DRAFT_PLATFORMS):
+            row, column = divmod(index, 3)
             item = ttk.Frame(platforms, padding=(6, 0))
-            item.grid(row=0, column=column, sticky="ew")
+            item.grid(row=row, column=column, sticky="nw", pady=3)
             selected = tk.BooleanVar(value=False)
             status = tk.StringVar(value="待选择")
             self.platform_choices[platform] = selected
@@ -156,6 +162,10 @@ class ArticleWindow:
             self.platform_actions[platform] = action
             action.grid(row=2, column=0, sticky="w")
             action.grid_remove()
+            review = ttk.Button(item)
+            self.platform_review[platform] = review
+            review.grid(row=3, column=0, sticky="w")
+            review.grid_remove()
         ttk.Label(outer, textvariable=self.status, wraplength=580, justify="left").pack(anchor="w")
         root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -292,6 +302,8 @@ class ArticleWindow:
             small.thumbnail((240, 104))
             self.preview_image = ImageTk.PhotoImage(small, master=self.root)
             self.preview.configure(image=self.preview_image, text="", cursor="hand2")
+        except RemoteImageError as error:
+            self.preview.configure(text=str(error))
         except Exception:
             self.preview.configure(text="无法预览封面，请检查图片路径或网址。")
 
@@ -374,7 +386,12 @@ class ArticleWindow:
             "CSDN": lambda: save_csdn_draft(prepare_csdn_article(options), self.job_status.put),
             "知乎": lambda: save_zhihu_draft(prepare_zhihu_article(options), self.job_status.put),
         }
+        for platform, save_draft in COMMUNITY_DRAFTS.items():
+            tasks[platform] = lambda platform=platform, save_draft=save_draft: save_draft(
+                prepare_web_draft_article(options, platform, draft.digest), self.job_status.put,
+            )
         self.draft_errors.clear()
+        self.draft_warnings.clear()
         if "微信公众号" in selected:
             try:
                 self.save_form_settings()
@@ -386,6 +403,7 @@ class ArticleWindow:
         for platform in DRAFT_PLATFORMS:
             self.platform_status[platform].set("等待保存" if platform in selected else "待选择")
             self.platform_actions[platform].grid_remove()
+            self.platform_review[platform].grid_remove()
         self.start_next_draft()
 
     def start_next_draft(self):
@@ -399,15 +417,41 @@ class ArticleWindow:
             self.platform_status[platform].set("保存中")
             self.begin_job(self.pool.submit(self.draft_tasks[platform]), f"正在保存{platform}草稿…")
             return
-        self.status.set("草稿保存已结束。点击失败项的「重试」可查看详情并单独重试。"
-                        if self.draft_errors else "所选平台的草稿已保存。")
+        if self.draft_errors:
+            self.status.set("草稿保存已结束。点击失败项的「重试」可查看详情并单独重试。")
+        elif self.draft_warnings:
+            self.status.set("所选平台的草稿已保存。点击「图片详情」可查看需要核对的图片。")
+        else:
+            self.status.set("所选平台的草稿已保存。")
 
-    def show_draft_error(self, platform: str, error: str):
+    def show_draft_error(self, platform: str, error: str, *, draft_url: str = ""):
         self.draft_errors[platform] = error
         self.platform_status[platform].set("保存失败")
         action = self.platform_actions[platform]
         action.configure(text="重试", command=lambda: self.retry_draft(platform))
         action.grid()
+        if draft_url or platform == ALIYUN_PLATFORM:
+            review = self.platform_review[platform]
+            review.configure(text="打开草稿箱", command=lambda: self.open_draft_box(platform, draft_url))
+            review.grid()
+
+    def open_draft_box(self, platform: str, url: str):
+        if platform == ALIYUN_PLATFORM:
+            # 草稿箱是编辑器内的弹窗，子进程负责打开并维持专用浏览器。
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "wechat_publisher.aliyun"],
+                    cwd=Path(__file__).resolve().parent.parent,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError as error:
+                messagebox.showerror("打开阿里云草稿箱失败", str(error), parent=self.root)
+        else:
+            webbrowser.open(url)
+
+    def show_image_warnings(self, platform: str):
+        messagebox.showinfo(f"{platform}草稿图片",
+                            "\n\n".join(self.draft_warnings[platform]), parent=self.root)
 
     def retry_draft(self, platform: str):
         if self.job is not None:
@@ -416,6 +460,7 @@ class ArticleWindow:
             return
         del self.draft_errors[platform]
         self.platform_actions[platform].grid_remove()
+        self.platform_review[platform].grid_remove()
         self.pending_drafts.append(platform)
         self.start_next_draft()
 
@@ -442,16 +487,24 @@ class ArticleWindow:
             if platform is not None:
                 url = WECHAT_DRAFTS_URL if isinstance(result, str) else result.url
                 action = self.platform_actions[platform]
-                action.configure(text="打开草稿箱", command=lambda: webbrowser.open(url))
+                action.configure(text="打开草稿箱", command=lambda: self.open_draft_box(platform, url))
                 action.grid()
-                self.platform_status[platform].set("保存成功")
-                self.status.set(result if isinstance(result, str) else f"{platform}草稿已保存：{url}")
+                if isinstance(result, WebDraft) and result.image_warnings:
+                    self.draft_warnings[platform] = result.image_warnings
+                    self.platform_status[platform].set("已保存，有图片待核对")
+                    review = self.platform_review[platform]
+                    review.configure(text="图片详情", command=lambda: self.show_image_warnings(platform))
+                    review.grid()
+                    self.status.set(f"{platform}草稿已保存。点击「图片详情」查看受影响的图片。")
+                else:
+                    self.platform_status[platform].set("保存成功")
+                    self.status.set(result if isinstance(result, str) else f"{platform}草稿已保存：{url}")
             else:
                 self.status.set(result)
         except Exception as error:
             self.status.set(str(error))
             if platform is not None:
-                self.show_draft_error(platform, str(error))
+                self.show_draft_error(platform, str(error), draft_url=getattr(error, "draft_url", ""))
         finally:
             self.job = None
             self.active_platform = None

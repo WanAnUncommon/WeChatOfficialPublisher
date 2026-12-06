@@ -33,6 +33,10 @@ OBJECT_KEY = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9]+)?")
 class ZhihuError(RuntimeError):
     """可在桌面窗口直接展示的知乎操作错误。"""
 
+    def __init__(self, message: str, *, draft_url: str = ""):
+        super().__init__(message)
+        self.draft_url = draft_url
+
 
 @dataclass(frozen=True)
 class ZhihuArticle:
@@ -331,13 +335,13 @@ def _save_draft(page: Page, title: str, content: str, status: Callable[[str], No
         created = _browser_request(page, "/api/articles/drafts", "POST",
                                    {"title": title, "content": "", "delta_time": 0})
     except Error as error:
-        raise ZhihuError("未收到知乎的建稿确认，请先到知乎草稿箱核对再重试。") from error
+        raise ZhihuError("未收到知乎的建稿确认，请先到知乎草稿箱核对再重试。",draft_url="https://www.zhihu.com/creator/manage/creation/article") from error
     if not created["ok"]:
         raise ZhihuError(f"知乎创建草稿失败（HTTP {created['status']}），请检查登录状态后再试。")
     payload = created["payload"]
     draft_id = str(payload.get("id", "")) if isinstance(payload, dict) and not payload.get("error") else ""
     if not re.fullmatch(r"[1-9][0-9]*", draft_id):
-        raise ZhihuError("知乎未返回草稿编号，请先到知乎草稿箱核对再重试。")
+        raise ZhihuError("知乎未返回草稿编号，请先到知乎草稿箱核对再重试。",draft_url="https://www.zhihu.com/creator/manage/creation/article")
     url = f"{ORIGIN}/p/{draft_id}/edit"
     endpoint = f"/api/articles/{draft_id}/draft"
 
@@ -345,12 +349,12 @@ def _save_draft(page: Page, title: str, content: str, status: Callable[[str], No
     try:
         updated = _browser_request(page, endpoint, "PATCH",{"title": title, "content": content})
     except Error as error:
-        raise ZhihuError(f"已创建知乎草稿，但正文保存结果未知。请先打开草稿核对：{url}") from error
+        raise ZhihuError(f"已创建知乎草稿，但正文保存结果未知。请先打开草稿核对：{url}", draft_url=url) from error
     returned = updated["payload"]
     if not updated["ok"] or (isinstance(returned, dict) and returned.get("error")):
-        raise ZhihuError(f"已创建知乎草稿，但正文写入失败（HTTP {updated['status']}）。草稿地址：{url}")
+        raise ZhihuError(f"已创建知乎草稿，但正文写入失败（HTTP {updated['status']}）。草稿地址：{url}", draft_url=url)
     if not updated["empty"] and not isinstance(returned, dict):
-        raise ZhihuError(f"知乎返回了无法识别的正文保存确认。请先打开草稿核对：{url}")
+        raise ZhihuError(f"知乎返回了无法识别的正文保存确认。请先打开草稿核对：{url}", draft_url=url)
     if cover_url:
         status("正在保存知乎草稿题图…")
         try:
@@ -359,14 +363,14 @@ def _save_draft(page: Page, title: str, content: str, status: Callable[[str], No
             })
             saved_payload = cover_saved["payload"]
             if not cover_saved["ok"] or (isinstance(saved_payload, dict) and saved_payload.get("error")):
-                raise ZhihuError(f"知乎草稿正文已保存，但题图写入失败（HTTP {cover_saved['status']}）。草稿地址：{url}")
+                raise ZhihuError(f"知乎草稿正文已保存，但题图写入失败（HTTP {cover_saved['status']}）。草稿地址：{url}",draft_url=url)
             # 写入响应未返回题图时，尝试回读草稿以确认保存结果。
             if not _has_cover(cover_saved, cover_url):
                 cover_saved = _browser_request(page, endpoint, "GET")
             if not _has_cover(cover_saved, cover_url):
-                raise ZhihuError(f"知乎草稿正文已保存，但未能确认题图。请打开草稿核对：{url}")
+                raise ZhihuError(f"知乎草稿正文已保存，但未能确认题图。请打开草稿核对：{url}", draft_url=url)
         except Error as error:
-            raise ZhihuError(f"知乎草稿正文已保存，但题图保存结果未知。请打开草稿核对：{url}") from error
+            raise ZhihuError(f"知乎草稿正文已保存，但题图保存结果未知。请打开草稿核对：{url}", draft_url=url) from error
     return ZhihuDraft(url)
 
 

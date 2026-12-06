@@ -98,7 +98,7 @@ def _replace_image_spans(body: str, spans: list[tuple[int, int, str]], urls: dic
     return body
 
 
-def _image_path(base: Path, source: str) -> Path:
+def _image_path(base: Path, source: str, *, label: str = "CSDN 正文图片") -> Path:
     if source.lower().startswith("file:"):
         parts = urlsplit(source)
         network = f"//{parts.netloc}" if parts.netloc.lower() not in {"", "localhost"} else ""
@@ -107,17 +107,19 @@ def _image_path(base: Path, source: str) -> Path:
     try:
         path = (base / Path(source).expanduser()).resolve()
         if path.suffix.lower() not in IMAGE_SUFFIXES:
-            raise CsdnError(f"CSDN 正文图片格式不受支持：{path}")
+            raise CsdnError(f"{label}格式不受支持：{path}")
         if not path.is_file():
-            raise CsdnError(f"找不到 CSDN 正文图片：{path}")
+            raise CsdnError(f"找不到{label}：{path}")
         if path.stat().st_size >= IMAGE_LIMIT:
-            raise CsdnError(f"CSDN 正文图片需小于 5 MB：{path}")
+            raise CsdnError(f"{label}需小于 5 MB：{path}")
     except (OSError, ValueError) as error:
-        raise CsdnError(f"无法读取 CSDN 正文图片：{source}") from error
+        raise CsdnError(f"无法读取{label}：{source}") from error
     return path
 
 
-def _prepare_images(article: CsdnArticle) -> tuple[list[tuple[int, int, str]], dict[str, Path]]:
+def _prepare_images(
+    article: CsdnArticle, *, platform: str = "CSDN",
+) -> tuple[list[tuple[int, int, str]], dict[str, Path]]:
     sources = _local_images(article.body)
     if not sources:
         return [], {}
@@ -127,8 +129,9 @@ def _prepare_images(article: CsdnArticle) -> tuple[list[tuple[int, int, str]], d
     # 遇到识别了图片、却无法安全定位源文本的写法时，在上传前提示用户。
     remaining = _local_images(_replace_image_spans(article.body, spans, placeholders))
     if remaining:
-        raise CsdnError(f"无法替换 CSDN 正文图片地址：{', '.join(sorted(remaining))}。请改用行内图片语法。")
-    paths = {source: _image_path(article.source.parent, source) for _, _, source in spans}
+        raise CsdnError(f"无法替换{platform}正文图片地址：{', '.join(sorted(remaining))}。请改用行内图片语法。")
+    paths = {source: _image_path(article.source.parent, source, label=f"{platform}正文图片")
+             for _, _, source in spans}
     return spans, paths
 
 

@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 from .csdn import CsdnArticle
 from .renderer import RenderedArticle, _article_header, _clean_fragment, render_markdown
 from .wechat import WeChatClient
+from .web_drafts import WebDraftArticle
 from .zhihu import ZhihuArticle
 
 
@@ -61,7 +62,7 @@ def read_article(options: ArticleOptions) -> tuple[Path, RenderedArticle]:
     return source, article
 
 
-def prepare_csdn_article(options: ArticleOptions) -> CsdnArticle:
+def _prepare_markdown_draft(options: ArticleOptions, platform: str) -> tuple[Path, str, str]:
     source, text = _read_source(options)
     _, body = _article_header(text)
     title = " ".join(options.title.split())
@@ -69,12 +70,21 @@ def prepare_csdn_article(options: ArticleOptions) -> CsdnArticle:
         # 未填标题时沿用原有的元数据、一级标题和文件名回退规则。
         title = " ".join(render_markdown(text, source_path=source).title.split())
     if not body.strip():
-        raise ValueError("CSDN 草稿正文不能为空。")
+        raise ValueError(f"{platform}草稿正文不能为空。")
     footer = (options.footer or "").strip()
     if footer:
         lines = "<br>".join(html.escape(line) for line in footer.splitlines())
         body = body.rstrip("\n") + f"\n\n<strong>{lines}</strong>\n"
-    return CsdnArticle(source, title, body)
+    return source, title, body
+
+
+def prepare_csdn_article(options: ArticleOptions) -> CsdnArticle:
+    return CsdnArticle(*_prepare_markdown_draft(options, "CSDN "))
+
+
+def prepare_web_draft_article(options: ArticleOptions, platform: str, digest: str = "") -> WebDraftArticle:
+    source, title, body = _prepare_markdown_draft(options, platform)
+    return WebDraftArticle(source, title, body, cover=options.cover.strip(), digest=digest.strip())
 
 
 def prepare_zhihu_article(options: ArticleOptions) -> ZhihuArticle:
