@@ -4,7 +4,6 @@ import base64
 import binascii
 import hashlib
 import hmac
-import os
 import re
 import time
 from collections.abc import Callable
@@ -16,6 +15,8 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 from bs4 import BeautifulSoup
+
+from .browser import DATA_DIR, browser_tab
 
 if TYPE_CHECKING:
     from playwright.sync_api import APIRequestContext, BrowserType, Page
@@ -303,7 +304,7 @@ def _prepare_images(page: Page, fragment: BeautifulSoup, directory: Path, status
 def _open_browser(chromium: BrowserType):
     from playwright.sync_api import Error
 
-    profile = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WeChatOfficialPublisher" / "zhihu-browser"
+    profile = DATA_DIR / "zhihu-browser"
     for channel in ("chrome", "msedge"):
         try:
             return chromium.launch_persistent_context(profile / channel, channel=channel, headless=False,
@@ -376,7 +377,7 @@ def _save_draft(page: Page, title: str, content: str, status: Callable[[str], No
 
 def save_zhihu_draft(article: ZhihuArticle, status: Callable[[str], None]) -> ZhihuDraft:
     try:
-        from playwright.sync_api import Error, TimeoutError, sync_playwright
+        from playwright.sync_api import Error, TimeoutError
     except ImportError as error:
         raise ZhihuError("当前 Python 环境无法加载 Playwright，请按 README 检查项目依赖。") from error
 
@@ -384,20 +385,15 @@ def save_zhihu_draft(article: ZhihuArticle, status: Callable[[str], None]) -> Zh
     if not fragment.get_text(strip=True) and not fragment.find("img", src=True):
         raise ZhihuError("知乎草稿正文不能为空。")
     try:
-        with sync_playwright() as playwright:
-            browser = _open_browser(playwright.chromium)
-            try:
-                page = browser.pages[0] if browser.pages else browser.new_page()
-                page.goto(WRITE_URL, wait_until="domcontentloaded", timeout=25_000)
-                if not WRITE_PAGE.match(page.url):
-                    status("请在打开的浏览器中登录知乎，登录后会自动继续。")
-                    try:
-                        page.wait_for_url(WRITE_PAGE, timeout=180_000)
-                    except TimeoutError as error:
-                        raise ZhihuError("等待知乎登录超时，请重新点击保存。") from error
-                cover_url = _prepare_images(page, fragment, article.source.parent, status, cover=article.cover)
-                return _save_draft(page, article.title, str(fragment), status, cover_url=cover_url)
-            finally:
-                browser.close()
+        with browser_tab("zhihu-browser", _open_browser) as page:
+            page.goto(WRITE_URL, wait_until="domcontentloaded", timeout=25_000)
+            if not WRITE_PAGE.match(page.url):
+                status("请在打开的浏览器中登录知乎，登录后会自动继续。")
+                try:
+                    page.wait_for_url(WRITE_PAGE, timeout=180_000)
+                except TimeoutError as error:
+                    raise ZhihuError("等待知乎登录超时，请重新点击保存。") from error
+            cover_url = _prepare_images(page, fragment, article.source.parent, status, cover=article.cover)
+            return _save_draft(page, article.title, str(fragment), status, cover_url=cover_url)
     except Error as error:
         raise ZhihuError("无法访问知乎写文章页面，请检查网络、浏览器及登录状态。") from error

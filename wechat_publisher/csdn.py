@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import html
-import os
 import re
 import sys
 from collections.abc import Callable
@@ -13,6 +12,8 @@ from urllib.request import url2pathname
 
 import markdown
 from bs4 import BeautifulSoup
+
+from .browser import DATA_DIR, browser_tab
 
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserType, Page, Response, Route
@@ -138,7 +139,7 @@ def _prepare_images(
 def _open_browser(chromium: BrowserType):
     from playwright.sync_api import Error
 
-    profile = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WeChatOfficialPublisher" / "csdn-browser"
+    profile = DATA_DIR / "csdn-browser"
     # 每种浏览器有自己的应用内配置，避免占用或改动用户的日常浏览器配置。
     for channel in ("chrome","msedge"):
         try:
@@ -452,7 +453,7 @@ def save_csdn_draft(article: CsdnArticle, status: Callable[[str], None]) -> Csdn
     if not article.title or len(article.title.encode("utf-16-le")) // 2 > 100:
         raise CsdnError("CSDN 草稿标题需在 100 个字符以内。")
     try:
-        from playwright.sync_api import Error, sync_playwright
+        from playwright.sync_api import Error
     except ImportError as error:
         if isinstance(error, ModuleNotFoundError) and error.name == "playwright":
             raise CsdnError("当前 Python 环境缺少 Playwright，请按 README 安装项目依赖。") from error
@@ -465,13 +466,8 @@ def save_csdn_draft(article: CsdnArticle, status: Callable[[str], None]) -> Csdn
 
     spans, paths = _prepare_images(article)
     try:
-        with sync_playwright() as playwright:
-            browser = _open_browser(playwright.chromium)
-            try:
-                page = browser.new_page()
-                page.set_default_timeout(10_000)
-                return _save(page, article, spans, paths, status)
-            finally:
-                browser.close()
+        with browser_tab("csdn-browser", _open_browser) as page:
+            page.set_default_timeout(10_000)
+            return _save(page, article, spans, paths, status)
     except Error as error:
         raise CsdnError("无法完成 CSDN 编辑器操作，请检查网络、登录状态和编辑器页面后重试。") from error

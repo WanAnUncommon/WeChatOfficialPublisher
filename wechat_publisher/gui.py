@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import io
-import subprocess
-import sys
 import tkinter as tk
 import webbrowser
 from collections import deque
@@ -12,14 +10,20 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 
+import customtkinter as ctk
 import requests
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+from tkinterdnd2 import TkinterDnD
 
-from .aliyun import PLATFORM as ALIYUN_PLATFORM, save_aliyun_draft
+from .aliyun import PLATFORM as ALIYUN_PLATFORM, open_aliyun_draft_box, save_aliyun_draft
+from .browser import close_browsers, enable_browser_reuse
 from .csdn import CsdnDraft, save_csdn_draft
 from .juejin import save_juejin_draft
 from .settings import form_defaults, save_settings
 from .tencent_cloud import save_tencent_cloud_draft
+from .ui import theme as t
+from .ui.settings_dialog import ACCOUNT_FIELDS, show_settings
+from .ui.widgets import PlatformButton, SourceCard, button, card, divider, field, label
 from .web_drafts import RemoteImageError, WebDraft, download_image
 from .workflow import (
     ArticleOptions, DraftOptions, prepare_article, prepare_csdn_article,
@@ -78,7 +82,8 @@ def load_cover_preview(source: str, directory: Path, bounds: tuple[int, int]) ->
 class ArticleWindow:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pool = ThreadPoolExecutor(max_workers=1, initializer=enable_browser_reuse)
+        self.draft_box_job: Future | None = None
         self.preview_pool = ThreadPoolExecutor(max_workers=2)
         self.job: Future[DraftResult] | None = None
         self.job_status: SimpleQueue[str] = SimpleQueue()
@@ -89,8 +94,8 @@ class ArticleWindow:
         self.draft_warnings: dict[str, tuple[str, ...]] = {}
         self.platform_choices: dict[str, tk.BooleanVar] = {}
         self.platform_status: dict[str, tk.StringVar] = {}
-        self.platform_actions: dict[str, ttk.Button] = {}
-        self.platform_review: dict[str, ttk.Button] = {}
+        self.platform_actions: dict[str, ctk.CTkButton] = {}
+        self.platform_review: dict[str, ctk.CTkButton] = {}
         self.preview_job: Future | None = None
         self.preview_timer = None
         self.preview_image = None
@@ -106,96 +111,177 @@ class ArticleWindow:
         self.footer_enabled = tk.BooleanVar(value=True)
         self.status = tk.StringVar(value="请选择 Markdown 文件。")
         root.title("微信文章助手")
-        outer = ttk.Frame(root, padding=12)
-        outer.pack(fill="both", expand=True)
-        tabs = ttk.Notebook(outer)
-        tabs.pack(fill="both", expand=True)
-        article = ttk.Frame(tabs, padding=8)
-        account = ttk.Frame(tabs, padding=8)
-        tabs.add(article, text="文章")
-        tabs.add(account, text="公众号设置")
-        for page in (article, account):
-            page.columnconfigure(1, weight=1)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        for key in ("source", "output", "title", "author", "cover", *ACCOUNT_FIELDS):
+            self.fields[key] = tk.StringVar(root)
+        try:
+            TkinterDnD.require(root)
+            can_drop = True
+        except (RuntimeError, tk.TclError):
+            # 部分系统没有兼容的 tkdnd 二进制库，保留文件对话框和路径输入。
+            can_drop = False
 
-        source = self.add_field(article, 0, "source", "Markdown 文件", browse=True)
-        source.bind("<FocusOut>", lambda _: self.select_source())
-        source.bind("<Return>", lambda _: self.select_source())
-        self.add_field(article, 1, "output", "HTML 输出目录", browse=True)
-        self.add_field(article, 2, "title", "标题")
-        self.add_field(article, 3, "author", "作者")
-        self.add_text(article, 4, "digest", "摘要")
-        cover = self.add_field(article, 5, "cover", "封面路径或网址", browse=True)
-        cover.bind("<Return>", lambda _: self.refresh_preview())
-        cover.bind("<FocusOut>", lambda _: self.refresh_preview())
-        self.preview = ttk.Label(article, text="暂无封面", wraplength=400)
-        self.preview.grid(row=6, column=1, sticky="w")
-        self.preview.bind("<Button-1>", self.show_cover)
-        ttk.Checkbutton(article, text="添加文末文案", variable=self.footer_enabled).grid(
-            row=7, column=1, sticky="w", pady=3)
-        self.add_text(article, 8, "footer", "文末文案")
-        self.add_field(account, 0, "appid", "AppID")
-        self.add_field(account, 1, "appsecret", "AppSecret", secret=True)
-        self.add_field(account, 2, "thumb_media_id", "备用封面素材 ID")
+        self.build_toolbar()
+        page = ctk.CTkScrollableFrame(root, fg_color=t.BACKGROUND, corner_radius=0,
+                                      scrollbar_button_color="#D1D1D6", scrollbar_button_hover_color=t.MUTED)
+        page.pack(fill="both", expand=True, padx=(24, 8), pady=(12, 0))
+        header = ctk.CTkFrame(page, fg_color="transparent")
+        header.pack(fill="x", pady=(4, 0))
+        label(header, "文章发布", t.TITLE).pack(side="left")
+        button(header, "公众号设置", lambda: show_settings(root, self.fields), link=True, width=96).pack(side="right")
+        label(page, "将 Markdown 文章同步到多个内容平台", t.SMALL, t.MUTED).pack(anchor="w", pady=(2, 12))
+        SourceCard(page, self.fields["source"], lambda: self.browse("source"), self.select_source,
+                   self.status, can_drop).pack(fill="x")
+        self.build_article(page)
+        self.build_platforms(page)
+        self.build_options(page)
         self.refresh_defaults("")
 
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x", pady=(8, 4))
-        self.render = ttk.Button(actions, text="生成HTML", command=self.start_render)
-        self.publish = ttk.Button(actions, text="保存到所选草稿箱", command=self.start_drafts)
-        self.render.pack(side="left")
-        self.publish.pack(side="left", padx=8)
-        platforms = ttk.LabelFrame(outer, text="草稿平台", padding=6)
-        platforms.pack(fill="x", pady=(0, 6))
+    def build_toolbar(self):
+        # 操作栏独立于滚动内容，短屏幕上也可以随时提交。
+        bar = ctk.CTkFrame(self.root, corner_radius=0, fg_color=t.CARD)
+        bar.pack(side="bottom", fill="x")
+        self.publish = button(bar, "保存草稿", self.start_drafts, primary=True, width=124)
+        self.publish.pack(side="right", padx=(10, 24), pady=14)
+        self.render = button(bar, "生成 HTML", self.start_render, width=112)
+        self.render.pack(side="right")
+        info = label(bar, "", t.SMALL, t.MUTED, textvariable=self.status, justify="left", anchor="w", wraplength=300)
+        info.pack(side="left", fill="x", expand=True, padx=(24, 12))
+        bar.bind("<Configure>", lambda _: info.configure(wraplength=max(160, self.root.winfo_width() - 320)))
+
+    def build_article(self, page):
+        label(page, "文章信息", t.SECTION).pack(anchor="w", pady=(16, 0))
+        article = card(page)
+        field(article, 0, "标题", self.fields["title"])
+        divider(article, 1)
+        field(article, 2, "作者", self.fields["author"])
+        divider(article, 3)
+        self.add_text(article, 4, "digest", "摘要")
+        divider(article, 5)
+        cover = field(article, 6, "封面", self.fields["cover"])
+        cover.bind("<Return>", lambda _: self.refresh_preview())
+        cover.bind("<FocusOut>", lambda _: self.refresh_preview())
+        button(article, "选择图片", lambda: self.browse("cover"), link=True).grid(row=6, column=2)
+        button(article, "移除", self.clear_cover, link=True, width=54).grid(row=6, column=3, padx=(0, 8))
+        self.preview = tk.Label(article, bg=t.CARD, fg=t.MUTED, font=(t.FONT[0], 10), wraplength=380)
+        self.preview.grid(row=7, column=1, sticky="w", pady=(0, 10))
+        self.preview.grid_remove()
+        self.preview.bind("<Button-1>", self.show_cover)
+
+    def clear_cover(self):
+        self.set("cover", "")
+        self.refresh_preview()
+
+    def build_options(self, page):
+        self.more = button(page, "更多设置  ﹀", self.toggle_options, link=True)
+        self.more.configure(fg_color=t.CARD, text_color=t.TEXT, height=42, corner_radius=12)
+        self.more.pack(fill="x", pady=(16, 12))
+        self.options = card(page)
+        field(self.options, 0, "HTML 输出目录", self.fields["output"])
+        button(self.options, "选择", lambda: self.browse("output"), link=True).grid(row=0, column=2, padx=8)
+        divider(self.options, 1)
+        label(self.options, "添加文末文案").grid(row=2, column=0, padx=16, pady=10, sticky="w")
+        ctk.CTkSwitch(self.options, text="", width=46, variable=self.footer_enabled, onvalue=True, offvalue=False,
+                      progress_color=t.BLUE).grid(row=2, column=2)
+        self.add_text(self.options, 3, "footer", "文末文案")
+        self.options.pack_forget()
+
+    def toggle_options(self):
+        if self.options.winfo_manager():
+            self.options.pack_forget()
+            self.more.configure(text="更多设置  ﹀")
+        else:
+            self.options.pack(fill="x", pady=(0, 16))
+            self.more.configure(text="收起设置  ︿")
+
+    def build_platforms(self, page):
+        header = ctk.CTkFrame(page, fg_color="transparent")
+        header.pack(fill="x", pady=(14, 4))
+        label(header, "发布平台", t.SECTION).pack(side="left")
+        self.select_all = button(header, "全选", self.toggle_platforms, link=True)
+        self.select_all.pack(side="right")
+        self.count = label(header, "", t.SMALL, t.MUTED)
+        self.count.pack(side="right")
+        choices = ctk.CTkFrame(page, fg_color="transparent")
+        choices.pack(fill="x")
         for column in range(3):
-            platforms.columnconfigure(column, weight=1, uniform="draft_platform")
+            choices.columnconfigure(column, weight=1, uniform="platform")
+
+        self.results = card(page)
+        self.progress = ctk.CTkProgressBar(self.results, height=5, progress_color=t.BLUE, fg_color=t.LINE)
+        self.progress.grid(row=0, column=0, columnspan=3, sticky="ew", padx=16, pady=14)
+        self.completed = label(self.results, "", t.SMALL, t.MUTED)
+        self.completed.grid(row=0, column=3, padx=12)
+        self.rows = {}
+        self.result_labels = {}
         for index, platform in enumerate(DRAFT_PLATFORMS):
+            choice = tk.BooleanVar(value=False)
+            self.platform_choices[platform] = choice
             row, column = divmod(index, 3)
-            item = ttk.Frame(platforms, padding=(6, 0))
-            item.grid(row=row, column=column, sticky="nw", pady=3)
-            selected = tk.BooleanVar(value=False)
-            status = tk.StringVar(value="待选择")
-            self.platform_choices[platform] = selected
-            self.platform_status[platform] = status
-            ttk.Checkbutton(item, text=platform, variable=selected).grid(row=0, column=0, sticky="w")
-            ttk.Label(item, textvariable=status).grid(row=1, column=0, sticky="w", pady=2)
-            action = ttk.Button(item, text="打开草稿箱")
-            self.platform_actions[platform] = action
-            action.grid(row=2, column=0, sticky="w")
-            action.grid_remove()
-            review = ttk.Button(item)
-            self.platform_review[platform] = review
-            review.grid(row=3, column=0, sticky="w")
-            review.grid_remove()
-        ttk.Label(outer, textvariable=self.status, wraplength=580, justify="left").pack(anchor="w")
-        root.protocol("WM_DELETE_WINDOW", self.close)
+            PlatformButton(choices, platform, choice, self.update_selection).grid(
+                row=row, column=column, sticky="ew", padx=4, pady=4)
+            self.platform_status[platform] = tk.StringVar(value="待选择")
+            item = ctk.CTkFrame(self.results, fg_color="transparent")
+            item.grid(row=index + 1, column=0, columnspan=4, sticky="ew", padx=14, pady=3)
+            item.columnconfigure(1, weight=1)
+            self.rows[platform] = item
+            label(item, platform, t.SMALL, width=130, anchor="w").grid(row=0, column=0)
+            state = label(item, "", t.SMALL, t.MUTED, textvariable=self.platform_status[platform])
+            state.grid(row=0, column=1, sticky="w")
+            self.result_labels[platform] = state
+            for col, actions in enumerate((self.platform_actions, self.platform_review), start=2):
+                action = button(item, "", None, link=True, width=94)
+                action.grid(row=0, column=col)
+                action.grid_remove()
+                actions[platform] = action
+        self.results.pack_forget()
+        self.update_selection()
 
-    def add_field(self, page, row, key, label, *, browse=False, secret=False):
-        ttk.Label(page, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
-        self.fields[key] = tk.StringVar()
-        entry = ttk.Entry(page, textvariable=self.fields[key], width=52, show="*" if secret else "")
-        entry.grid(row=row, column=1, sticky="ew", pady=3)
-        if browse:
-            ttk.Button(page, text="浏览…", command=lambda: self.browse(key)).grid(row=row, column=2, padx=(8, 0))
-        return entry
+    def update_progress(self):
+        # 以提交时的任务快照为准，期间重新勾选平台不会改变分母。
+        colors = {"保存成功": t.SUCCESS, "保存失败": t.ERROR, "保存中": t.HOVER, "已保存，有图片待核对": t.WARNING}
+        total = len(self.draft_tasks)
+        done = 0
+        for platform in self.draft_tasks:
+            status = self.platform_status[platform].get()
+            self.result_labels[platform].configure(text_color=colors.get(status, t.MUTED))
+            if status not in {"等待保存", "保存中"}:
+                done += 1
+        self.completed.configure(text=f"已处理 {done} / {total}")
+        self.progress.set(done / total if total else 0)
 
-    def add_text(self, page, row, key, label):
-        ttk.Label(page, text=label).grid(row=row, column=0, sticky="nw", pady=4)
-        frame = ttk.Frame(page)
-        frame.grid(row=row, column=1, sticky="ew", pady=3)
+    def update_selection(self):
+        count = sum(choice.get() for choice in self.platform_choices.values())
+        total = len(self.platform_choices)
+        self.count.configure(text=f"已选 {count} / {total}")
+        self.select_all.configure(text="取消全选" if count == total else "全选")
+
+    def toggle_platforms(self):
+        # 只修改勾选状态，正在执行的任务和已保存的结果保持不变。
+        select = not all(choice.get() for choice in self.platform_choices.values())
+        for choice in self.platform_choices.values():
+            choice.set(select)
+        self.update_selection()
+
+    def add_text(self, page, row, key, title):
+        label(page, title).grid(row=row, column=0, sticky="nw", padx=16, pady=6)
+        frame = tk.Frame(page, bg=t.CARD)
+        frame.grid(row=row, column=1, columnspan=3, sticky="ew", padx=(6, 16), pady=8)
         frame.columnconfigure(0, weight=1)
-        box = tk.Text(frame, height=3, width=52, wrap="word", undo=True)
+        box = tk.Text(frame, height=3, width=1, wrap="word", undo=True, relief="flat", font=(t.FONT[0], 10),
+                      bg=t.CARD, fg=t.TEXT, highlightthickness=1, highlightbackground=t.CARD, highlightcolor=t.BLUE)
         box.grid(row=0, column=0, sticky="ew")
         scroll = ttk.Scrollbar(frame, command=box.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         box.configure(yscrollcommand=scroll.set)
         self.text_fields[key] = box
         if key == "digest":
-            counter = ttk.Label(frame, text="0字")
+            counter = tk.Label(frame, text="0 字", bg=t.CARD, fg=t.MUTED)
             counter.grid(row=1, column=0, columnspan=2, sticky="e")
 
             def update_count(_event):
                 if box.edit_modified():
-                    counter.configure(text=f"{len(box.get('1.0', 'end-1c'))}字")
+                    counter.configure(text=f"{len(box.get('1.0', 'end-1c'))} 字")
                     box.edit_modified(False)
 
             # 同时捕获键盘编辑、粘贴、撤销和程序回填。
@@ -286,10 +372,13 @@ class ArticleWindow:
         self.large_cover = None
         self.preview_image = None
         self.preview.configure(image="", cursor="", text="正在加载封面…" if cover else "暂无封面")
-        if cover:
-            bounds = (int(self.root.winfo_screenwidth() * 0.9), int(self.root.winfo_screenheight() * 0.85))
-            self.preview_job = self.preview_pool.submit(load_cover_preview, cover, directory, bounds)
-            self.check_preview()
+        if not cover:
+            self.preview.grid_remove()
+            return
+        self.preview.grid()
+        bounds = (int(self.root.winfo_screenwidth() * 0.9), int(self.root.winfo_screenheight() * 0.85))
+        self.preview_job = self.preview_pool.submit(load_cover_preview, cover, directory, bounds)
+        self.check_preview()
 
     def check_preview(self):
         if not self.preview_job.done():
@@ -299,8 +388,13 @@ class ArticleWindow:
         try:
             self.large_cover = self.preview_job.result()
             small = self.large_cover.copy()
-            small.thumbnail((240, 104))
-            self.preview_image = ImageTk.PhotoImage(small, master=self.root)
+            small.thumbnail((240, 104), Image.Resampling.LANCZOS)
+            # 只裁剪预览副本，保留原图用于查看和上传。
+            mask = Image.new("L", small.size)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, small.width - 1, small.height - 1), radius=8, fill=255)
+            rounded = Image.new("RGBA", small.size, t.CARD)
+            rounded.paste(small.convert("RGBA"), mask=mask)
+            self.preview_image = ImageTk.PhotoImage(rounded, master=self.root)
             self.preview.configure(image=self.preview_image, text="", cursor="hand2")
         except RemoteImageError as error:
             self.preview.configure(text=str(error))
@@ -400,6 +494,13 @@ class ArticleWindow:
             tasks["微信公众号"] = lambda: process_article(options, draft)
         self.draft_tasks = {platform: tasks[platform] for platform in selected}
         self.pending_drafts.extend(selected)
+        if not self.results.winfo_manager():
+            self.results.pack(fill="x", before=self.more, pady=(8, 0))
+        for platform, row in self.rows.items():
+            if platform in selected:
+                row.grid()
+            else:
+                row.grid_remove()
         for platform in DRAFT_PLATFORMS:
             self.platform_status[platform].set("等待保存" if platform in selected else "待选择")
             self.platform_actions[platform].grid_remove()
@@ -415,8 +516,10 @@ class ArticleWindow:
                 continue
             self.active_platform = platform
             self.platform_status[platform].set("保存中")
+            self.update_progress()
             self.begin_job(self.pool.submit(self.draft_tasks[platform]), f"正在保存{platform}草稿…")
             return
+        self.update_progress()
         if self.draft_errors:
             self.status.set("草稿保存已结束。点击失败项的「重试」可查看详情并单独重试。")
         elif self.draft_warnings:
@@ -436,18 +539,23 @@ class ArticleWindow:
             review.grid()
 
     def open_draft_box(self, platform: str, url: str):
-        if platform == ALIYUN_PLATFORM:
-            # 草稿箱是编辑器内的弹窗，子进程负责打开并维持专用浏览器。
-            try:
-                subprocess.Popen(
-                    [sys.executable, "-m", "wechat_publisher.aliyun"],
-                    cwd=Path(__file__).resolve().parent.parent,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except OSError as error:
-                messagebox.showerror("打开阿里云草稿箱失败", str(error), parent=self.root)
-        else:
-            webbrowser.open(url)
+        if platform != ALIYUN_PLATFORM:
+            if not webbrowser.open_new_tab(url):
+                messagebox.showerror("打开草稿箱失败", f"请在浏览器中打开 {url}", parent=self.root)
+            return
+        # 阿里云草稿箱是网页弹窗，在上传线程复用同一浏览器，避免重复占用配置目录。
+        if self.draft_box_job is None:
+            self.draft_box_job = self.pool.submit(open_aliyun_draft_box, wait_for_close=False)
+            self.root.after(100, self.check_draft_box)
+
+    def check_draft_box(self):
+        if not self.draft_box_job.done():
+            self.root.after(100, self.check_draft_box)
+            return
+        error = self.draft_box_job.exception()
+        self.draft_box_job = None
+        if error:
+            messagebox.showerror("打开阿里云草稿箱失败", str(error), parent=self.root)
 
     def show_image_warnings(self, platform: str):
         messagebox.showinfo(f"{platform}草稿图片",
@@ -466,7 +574,7 @@ class ArticleWindow:
 
     def begin_job(self, job, status):
         for button in (self.render, self.publish):
-            button.state(["disabled"])
+            button.configure(state="disabled")
         self.status.set(status)
         self.job = job
         self.root.after(100, self.check_result)
@@ -508,27 +616,37 @@ class ArticleWindow:
         finally:
             self.job = None
             self.active_platform = None
+            if platform is not None:
+                self.update_progress()
             if self.pending_drafts:
                 self.start_next_draft()
             if self.job is None:
                 for button in (self.render, self.publish):
-                    button.state(["!disabled"])
+                    button.configure(state="normal")
 
     def close(self):
-        if self.job is not None:
+        if self.job is not None or self.draft_box_job is not None:
             messagebox.showinfo("文章处理中", "请等当前操作完成后再关闭窗口。", parent=self.root)
             return
         if self.preview_timer is not None:
             self.root.after_cancel(self.preview_timer)
         self.preview_pool.shutdown(wait=False, cancel_futures=True)
+        self.pool.submit(close_browsers)
         self.pool.shutdown(wait=False)
         self.root.destroy()
 
 
 def open_window():
-    root = tk.Tk()
-    root.withdraw()
+    ctk.set_appearance_mode("light")
+    root = ctk.CTk(fg_color=t.BACKGROUND)
+    # 由 CustomTkinter 在首次进入事件循环时显示窗口，避免 Windows 下窗口保持隐藏。
     ArticleWindow(root)
-    center_window(root)
-    root.deiconify()
+    # 根据系统缩放换算可用的逻辑尺寸，避免高 DPI 下底部按钮超出屏幕。
+    scale = max(1.0, root.winfo_fpixels("1i") / 96)
+    width = min(780, int(root.winfo_screenwidth() / scale) - 48)
+    height = min(850, int(root.winfo_screenheight() / scale) - 100)
+    root.minsize(min(590, width), min(420, height))
+    x = max(0, int((root.winfo_screenwidth() - width * scale) / 2))
+    y = max(0, int((root.winfo_screenheight() - height * scale) / 2) - 24)
+    root.geometry(f"{width}x{height}+{x}+{y}")
     root.mainloop()

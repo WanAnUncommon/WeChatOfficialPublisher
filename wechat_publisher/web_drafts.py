@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import io
-import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,6 +18,8 @@ from .csdn import (
     CsdnArticle, CsdnError, _image_key, _image_path, _image_spans, _local_images, _prepare_images,
     _replace_image_spans,
 )
+
+from .browser import DATA_DIR, browser_tab
 
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, Page
@@ -47,36 +48,33 @@ class WebDraft:
 @contextmanager
 def draft_browser(
     platform: str, profile_name: str, editor_url: str,
-    status: Callable[[str], None],
+    status: Callable[[str], None], *, restore_session: bool = False, keep_open: bool = False,
 ) -> Iterator[Page]:
     try:
-        from playwright.sync_api import Error, sync_playwright
+        from playwright.sync_api import Error
     except ImportError as error:
         raise WebDraftError("当前 Python 环境无法加载 Playwright，请按 README 安装依赖。") from error
 
-    profile = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WeChatOfficialPublisher" / profile_name
-    try:
-        with sync_playwright() as playwright:
-            # 每个平台独立保存登录状态。登录和网页要求的身份验证都在浏览器中完成。
-            for channel in ("chrome", "msedge"):
-                try:
-                    browser = playwright.chromium.launch_persistent_context(
-                        profile / channel, channel=channel, headless=False, timeout=15_000,
-                    )
-                    break
-                except Error as error:
-                    if "Executable doesn't exist" not in str(error):
-                        raise WebDraftError(f"无法打开{platform}专用浏览器，请关闭已有专用窗口后重试。") from error
-            else:
-                raise WebDraftError("找不到 Google Chrome 或 Microsoft Edge。")
+    profile = DATA_DIR / profile_name
+
+    def launch(chromium):
+        for channel in ("chrome", "msedge"):
             try:
-                page = browser.pages[0] if browser.pages else browser.new_page()
-                page.set_default_timeout(10_000)
-                status(f"正在打开{platform}编辑器。如需登录，请在浏览器中完成后返回编辑器。")
-                page.goto(editor_url, wait_until="domcontentloaded", timeout=30_000)
-                yield page
-            finally:
-                browser.close()
+                return chromium.launch_persistent_context(
+                    profile / channel, channel=channel, headless=False, timeout=15_000,
+                    args=["--restore-last-session"] if restore_session else [],
+                )
+            except Error as error:
+                if "Executable doesn't exist" not in str(error):
+                    raise WebDraftError(f"无法打开{platform}专用浏览器，请关闭已有专用窗口后重试。") from error
+        raise WebDraftError("找不到 Google Chrome 或 Microsoft Edge。")
+
+    try:
+        with browser_tab(profile_name, launch, keep_open=keep_open) as page:
+            page.set_default_timeout(10_000)
+            status(f"正在检查{platform}登录状态…")
+            page.goto(editor_url, wait_until="domcontentloaded", timeout=30_000)
+            yield page
     except Error as error:
         raise WebDraftError(f"{platform}编辑器操作中断，请检查登录状态及网页提示后重试。") from error
 
@@ -191,6 +189,7 @@ def remote_image(source: str) -> dict:
 def remote_body(
     article: WebDraftArticle, body: str, upload: Callable[[dict], str], status: Callable[[str], None],
     warnings: list[str], *, platform: str = "掘金", keep_original_on_failure: bool = False,
+    allow_missing_cover: bool = False,
 ) -> tuple[str, Path | dict | None]:
     # 使用原始 URL（包括百分号编码和查询参数）下载外链图片。
     rendered = markdown.markdown(article.body, extensions=["extra", "sane_lists"], output_format="html5")
@@ -232,7 +231,13 @@ def remote_body(
         label = sources[key].split("?", 1)[0].split("#", 1)[0]
         warnings.append(f"无法定位 Markdown 图片地址，已保留原链接：{label}")
     replacements = [span for span in spans if span[2] in urls]
-    cover = shared_cover if shared_cover_attempted else cover_file(article, platform, warnings)
+    try:
+        cover = shared_cover if shared_cover_attempted else cover_file(article, platform, warnings)
+    except CsdnError as error:
+        if not allow_missing_cover:
+            raise
+        warnings.append(f"{platform}封面未上传。{error}")
+        cover = None
     return _replace_image_spans(body, replacements, urls), cover
 
 

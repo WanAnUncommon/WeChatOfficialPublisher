@@ -25,3 +25,6 @@ dist/
 Thumbs.db
 Desktop.ini
 
+
+# Private browser profiles
+/.local-data/
