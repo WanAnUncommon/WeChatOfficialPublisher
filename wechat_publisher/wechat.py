@@ -158,6 +158,68 @@ def _convert_webp_for_wechat(asset: ImageAsset) -> ImageAsset:
     )
 
 
+def _compress_cover_for_wechat(asset: ImageAsset) -> ImageAsset:
+    """Compress an oversized cover into a supported JPEG or PNG under 2 MB."""
+    if len(asset.data) <= COVER_IMAGE_MAX_BYTES:
+        return asset
+
+    try:
+        with Image.open(io.BytesIO(asset.data)) as image:
+            # Static cover encodings keep transparent artwork when possible. Animated
+            # formats use their first frame because WeChat cover material is static.
+            image.seek(0)
+            image.load()
+            has_transparency = (
+                image.mode in {"RGBA", "LA"}
+                or (image.mode == "P" and "transparency" in image.info)
+            )
+            converted = image.convert("RGBA" if has_transparency else "RGB")
+
+            while True:
+                if has_transparency:
+                    for colors in (256, 192, 128, 96, 64, 32):
+                        candidate = io.BytesIO()
+                        converted.quantize(
+                            colors=colors,
+                            method=Image.Quantize.FASTOCTREE,
+                        ).save(candidate, format="PNG", optimize=True)
+                        data = candidate.getvalue()
+                        if len(data) <= COVER_IMAGE_MAX_BYTES:
+                            return ImageAsset(
+                                source=asset.source,
+                                filename=f"{Path(asset.filename).stem}.png",
+                                mime_type="image/png",
+                                data=data,
+                            )
+                else:
+                    for quality in (90, 85, 80, 75, 70, 60, 50, 40, 30, 20):
+                        candidate = io.BytesIO()
+                        converted.save(
+                            candidate,
+                            format="JPEG",
+                            quality=quality,
+                            optimize=True,
+                            progressive=True,
+                        )
+                        data = candidate.getvalue()
+                        if len(data) <= COVER_IMAGE_MAX_BYTES:
+                            return ImageAsset(
+                                source=asset.source,
+                                filename=f"{Path(asset.filename).stem}.jpg",
+                                mime_type="image/jpeg",
+                                data=data,
+                            )
+
+                smaller_size = _next_smaller_size(converted.size)
+                if smaller_size == converted.size:
+                    break
+                converted = converted.resize(smaller_size, Image.Resampling.LANCZOS)
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        raise WeChatError(f"无法压缩封面图片：{asset.source}") from exc
+
+    raise WeChatError(f"封面图片压缩后仍超过 2 MB 微信限制：{asset.source}")
+
+
 class WeChatClient:
     def __init__(
         self,
@@ -294,10 +356,7 @@ class WeChatClient:
             raise WeChatError(
                 f"封面图片仅支持 JPG/PNG/GIF/BMP：{asset.source}（识别为 {asset.mime_type}）"
             )
-        if len(asset.data) > COVER_IMAGE_MAX_BYTES:
-            raise WeChatError(
-                f"封面图片超过 2 MB 微信限制：{asset.source}（{len(asset.data)} 字节）"
-            )
+        asset = _compress_cover_for_wechat(asset)
 
         response = self.session.post(
             MATERIAL_URL,
